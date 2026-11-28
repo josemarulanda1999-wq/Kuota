@@ -46,13 +46,95 @@ function migrateConfig(c){
   return out;
 }
 
+/* ---- respaldo en el celular: nada de lo que se registra se pierde si la nube lo rechaza por un bloqueo ----
+   Cada registro nuevo queda copiado en este equipo hasta que la nube confirma que lo guardó. Si la suscripción
+   se vence o Kuota bloquea la cuenta antes de que suba (p. ej. el cobrador estaba sin señal), la copia se queda
+   aquí y se sube sola cuando la cuenta vuelve a estar activa. Lo que aun así no se pueda subir se muestra en una lista. */
+const PEND_COLS = ['clientes','prestamos','pagos','movruta','visitas','renovaciones','entregas','salidas','ingresos','capital','aprobaciones'];
+function pendClave(f){ return 'kuota_'+(f||'pend')+'_'+((ME&&ME.empresaId)||'')+'_'+((ME&&ME.uid)||''); }
+function pendLeer(f){ try{ const l=JSON.parse(localStorage.getItem(pendClave(f))||'[]'); return Array.isArray(l)?l:[]; }catch(e){ return []; } }
+function pendGuardar(l, f){ try{ if(l.length) localStorage.setItem(pendClave(f), JSON.stringify(l.slice(-400))); else localStorage.removeItem(pendClave(f)); }catch(e){} }
+function pendCabe(col, data){ if(!PEND_COLS.includes(col)) return false; try{ return JSON.stringify(data).length < 30000; }catch(e){ return false; } }
+function pendPoner(col, id, data){ if(!ME || !pendCabe(col, data)) return; const l=pendLeer().filter(x=>x.k!==id); l.push({k:id, col, id, data, t:Date.now()}); pendGuardar(l); }
+function pendPonerUpd(col, id, data){ if(!ME || !pendCabe(col, data)) return; const l=pendLeer(), k='u:'+id, x=l.find(y=>y.k===k);
+  if(x) Object.assign(x.data, data); else l.push({k, op:'upd', col, id, data:Object.assign({}, data), t:Date.now()}); pendGuardar(l); }
+function pendQuitar(k){ const l=pendLeer(), n=l.filter(x=>x.k!==k); if(n.length!==l.length) pendGuardar(n); }
+function pendCambiar(id, data){ const l=pendLeer(), x=l.find(y=>y.k===id); if(x){ Object.assign(x.data, data); pendGuardar(l); } }
+function cuentaVigente(){ const e=estadoSuscripcion(EMPRESA).estado; return e==='activa' || e==='gracia'; }
+// la nube rechazó un registro: si es porque la cuenta quedó bloqueada se guarda en el celular para subirlo después
+function falloGuardar(col, k, guardarCopia){ return e=>{
+  if(!(e && e.code==='permission-denied')){ pendQuitar(k); return falloNube(e); }
+  if(!cuentaVigente()){ if(guardarCopia) guardarCopia(); return avisarPendientes(); }
+  falloNube(e);
+  // el aviso de bloqueo puede llegar unos segundos después del rechazo
+  setTimeout(()=>{ if(!cuentaVigente()){ if(guardarCopia) guardarCopia(); avisarPendientes(); } else pendQuitar(k); }, 5000);
+}; }
+function nubeNuevo(col, id, obj){
+  pendPoner(col, id, obj);
+  S.set(col, id, obj).then(()=>pendQuitar(id), falloGuardar(col, id));
+}
+function avisarPendientes(){ if(datosActivos) scheduleRender(); }
+function pendFallido(x){ const l=pendLeer('fallidos'); l.push(Object.assign({}, x, {falloEn:Date.now()})); pendGuardar(l, 'fallidos'); }
+const conTiempo = (p, ms) => Promise.race([p.then(()=>'ok'), new Promise(r=>setTimeout(()=>r('tarde'), ms))]);
+let subiendoPend = false;
+async function subirPendientes(manual){
+  if(subiendoPend || !ME || !datosActivos || !cuentaVigente()) return;
+  if(navigator.onLine===false){ if(manual) toast('Sin señal: se suben cuando vuelva el internet'); return; }
+  const l = pendLeer(); if(!l.length){ if(manual) toast('No hay nada pendiente'); return; }
+  subiendoPend = true; let subidos = 0, malos = 0;
+  try{
+    for(const x of l){
+      if(!cuentaVigente()) break;
+      if(!x.op && Date.now()-(x.t||0) < 60000) continue;           // recién hecho: lo está subiendo la app
+      if(!x.op){ const hay = await S.enNube(x.col, x.id); if(hay===null) continue; if(hay){ pendQuitar(x.k); continue; } }
+      try{
+        const r = await conTiempo(x.op==='upd' ? S.update(x.col, x.id, x.data) : S.set(x.col, x.id, x.data), 20000);
+        if(r==='ok'){ pendQuitar(x.k); subidos++; }
+      }catch(e){
+        if(e && e.code==='permission-denied' && !cuentaVigente()) break;
+        pendQuitar(x.k); pendFallido(x); malos++;
+      }
+    }
+  } finally { subiendoPend = false; }
+  if(subidos) toast(`Se subieron ${subidos} registro${subidos===1?'':'s'} que estaban guardados en este celular`);
+  if(malos) toast(`${malos} registro${malos===1?'':'s'} no se pudo guardar. Revisa el aviso arriba`);
+  if(subidos || malos) scheduleRender(); else if(manual) toast('Aún no se pudo subir. Se intenta solo más tarde');
+}
+function descPend(x){
+  const d = x.data||{}, tipo = COLS_AUDIT[x.col] || x.col;
+  if(x.op==='upd') return `Cambio en ${tipo} · ${describirDoc(x.col, Object.assign({}, (DB[x.col]||[]).find(y=>y.id===x.id)||{}, d))}`;
+  if(x.col==='pagos'){ const p = DB.prestamos.find(y=>y.id===d.prestamoId)||{}; return `Pago de ${nombreCliente(p.clienteId)||'cliente'} · ${fmt(d.monto)} · ${fdate(d.fecha)}`; }
+  if(x.col==='clientes') return `Cliente nuevo · ${d.nombre||''}`;
+  if(x.col==='prestamos') return `Préstamo · ${nombreCliente(d.clienteId)} · ${fmt(d.monto)} · ${fdate(d.fecha)}`;
+  if(x.col==='visitas') return `Visita · ${nombreCliente(d.clienteId)} · ${fdate(d.fecha)}`;
+  return `${tipo[0].toUpperCase()+tipo.slice(1)} · ${describirDoc(x.col, d)}`;
+}
+function avisoPendientes(){
+  const p = pendLeer().filter(x=>x.op || Date.now()-(x.t||0) > 120000), f = pendLeer('fallidos');
+  if(!p.length && !f.length) return '';
+  return `<div class="banner">${f.length?`<b>${f.length} registro${f.length===1?'':'s'} no se pudo guardar en la nube.</b> Vuelve a registrarlo${f.length===1?'':'s'} a mano. `:''}${p.length?`${p.length} registro${p.length===1?'':'s'} de este celular aún no ${p.length===1?'está':'están'} en la nube (sin señal o cuenta bloqueada); ${p.length===1?'está guardado':'están guardados'} aquí y se suben solos. `:''}<button class="btn sm" onclick="verPendientes()">Ver</button></div>`;
+}
+function verPendientes(){
+  const p = pendLeer(), f = pendLeer('fallidos');
+  const fila = (x, i, fall) => `<tr><td>${esc(descPend(x))}<div class="muted" style="font-size:12px">Hecho ${new Date(x.t||0).toLocaleString('es-CO',{day:'numeric',month:'short',hour:'numeric',minute:'2-digit'})}</div></td>${fall?`<td class="num"><button class="btn sm" onclick="quitarFallido(${i})">Ya lo registré</button></td>`:''}</tr>`;
+  openModal(`<h2>Registros guardados en este celular</h2>
+    ${f.length?`<h3 style="margin-top:6px">No se pudieron guardar (${f.length})</h3><p class="muted" style="font-size:13px">La nube no los aceptó (por ejemplo, el día ya se cerró o pasaron más de 3 días). Regístralos de nuevo y luego márcalos.</p><table><tbody>${f.map((x,i)=>fila(x,i,true)).join('')}</tbody></table>`:''}
+    ${p.length?`<h3 style="margin-top:10px">Esperando subir (${p.length})</h3><p class="muted" style="font-size:13px">Se suben solos cuando haya señal y la cuenta esté activa. No borres la app ni sus datos.</p><table><tbody>${p.map((x,i)=>fila(x,i,false)).join('')}</tbody></table>`:''}
+    ${!p.length && !f.length?'<div class="empty">Todo está guardado en la nube.</div>':''}
+    <div class="row" style="margin-top:14px">${p.length?'<button class="btn pri" id="pendSubir">Subir ahora</button>':''}<button class="btn" onclick="closeModal()">Cerrar</button></div>`);
+  const b=document.getElementById('pendSubir'); if(b) b.onclick=async ()=>{ b.disabled=true; await subirPendientes(true); closeModal(); render(); };
+}
+function quitarFallido(i){ const f=pendLeer('fallidos'); f.splice(i,1); pendGuardar(f,'fallidos'); closeModal(); render(); if(f.length) verPendientes(); }
+window.addEventListener && window.addEventListener('online', ()=>setTimeout(()=>subirPendientes(), 3000));
+setInterval(()=>{ try{ subirPendientes(); }catch(e){} }, 180000);
+
 /* ---- escritura en la nube: se aplica local de inmediato y se sincroniza ---- */
 function falloNube(e){ console.error(e); toast(e && e.code==='permission-denied' ? 'No tienes permiso para hacer eso' : 'No se pudo guardar en la nube'); }
 function dbAdd(col, data){
   const id = S.newId(col);
   const obj = Object.assign({id, creado:Date.now(), creadoPor: ME?ME.uid:''}, data);
   DB[col].push(obj);
-  S.set(col, id, obj).catch(falloNube);
+  nubeNuevo(col, id, obj);
   return id;
 }
 function dbUpd(col, id, data){
@@ -60,7 +142,8 @@ function dbUpd(col, id, data){
   if(['prestamos','pagos','clientes'].includes(col) && typeof auditar==='function' && !('orden' in data && Object.keys(data).length===1) && !('lat' in data) && !('castigado' in data))
     auditar('editar', COLS_AUDIT[col], id, describirDoc(col, cur) + ' → ' + Object.keys(data).filter(k=>cur && String(cur[k])!==String(data[k])).join(', '));
   if(cur) Object.assign(cur, data);
-  S.update(col, id, data).catch(falloNube);
+  pendCambiar(id, data);
+  S.update(col, id, data).then(()=>pendQuitar('u:'+id), falloGuardar(col, 'u:'+id, ()=>pendPonerUpd(col, id, data)));
 }
 const COLS_AUDIT = {prestamos:'préstamo', pagos:'pago', clientes:'cliente', entregas:'entrega/base', movruta:'gasto de ruta', salidas:'egreso', ingresos:'ingreso', capital:'capital', cierres:'cierre de ruta', renovaciones:'renovación'};
 function describirDoc(col, x){
@@ -71,7 +154,7 @@ function describirDoc(col, x){
 }
 function dbDel(col, id){
   if(COLS_AUDIT[col] && typeof auditar==='function') auditar(col==='cierres'?'reabrir':'borrar', COLS_AUDIT[col], id, describirDoc(col, (DB[col]||[]).find(x=>x.id===id)));
-  DB[col] = DB[col].filter(x=>x.id!==id);
+  DB[col] = DB[col].filter(x=>x.id!==id); pendQuitar(id); pendQuitar('u:'+id);
   S.remove(col, id).catch(falloNube);
 }
 const CAMPOS_FINANZAS = ['capitalInicial','fechaCapital'];   // solo el CEO los puede leer
@@ -548,7 +631,7 @@ function render(){
   if(!isCeo() && SOLO_CEO.includes(view)) view='cobros';
   renderNav();
   const m = document.getElementById('main');
-  m.innerHTML = avisoSoporte() + avisoSuscripcion() + avisoIntentos() + tabsCaja() + (VIEWS[view]||VIEWS.panel)();
+  m.innerHTML = avisoSoporte() + avisoSuscripcion() + avisoPendientes() + avisoIntentos() + tabsCaja() + (VIEWS[view]||VIEWS.panel)();
   if(AFTER[view]) AFTER[view]();
 }
 
@@ -593,7 +676,7 @@ function arrancarCajaEnCero(){
     const hora = new Date(ts).toLocaleString('es-CO',{day:'numeric',month:'short',hour:'numeric',minute:'2-digit'});
     // el ajuste queda registrado justo antes de esa hora, para que todo lo de después cuente
     const id = S.newId('capital'), obj = {fecha: ymd(new Date(ts)), concepto: `Ajuste de arranque: la caja empieza en 0 desde ${hora}`, valor: ajuste, creado: ts - 1, creadoPor: ME.uid};
-    DB.capital.push(Object.assign({id}, obj)); S.set('capital', id, obj).catch(falloNube);
+    DB.capital.push(Object.assign({id}, obj)); nubeNuevo('capital', id, obj);
     closeModal(); render(); toast(`Listo: la caja empieza en 0 desde ${hora}`); };
 }
 VIEWS.panel = () => {
@@ -2040,6 +2123,7 @@ function pantallaBloqueo(){
   pantalla(`<img src="logo_dark.png" class="login-brand" alt="Kuota"><h1 style="font-size:22px">${titulo}</h1>
     <p class="sub">${ME.rol==='ceo'?'Para volver a usar Kuota, realiza el pago de tu suscripción y avísanos.':'Habla con el dueño del negocio para que reactive la suscripción.'}</p>
     ${ME.rol==='ceo'?`<div class="calcbox" style="grid-template-columns:1fr 1fr;margin:14px 0"><div><div class="l">Mensualidad</div><div class="v">${fmt(planMensual(EMPRESA||{}))}</div></div><div><div class="l">Pagado hasta</div><div class="v" style="font-size:15px">${EMPRESA&&EMPRESA.pagadoHasta?fdate(EMPRESA.pagadoHasta):'—'}</div></div></div>${instruccionesPago()}`:''}
+    ${(()=>{ const n=pendLeer().length; return n?`<div class="banner" style="margin-top:14px"><b>Tus datos no se pierden.</b> En este celular hay ${n} registro${n===1?'':'s'} hecho${n===1?'':'s'} antes del bloqueo que aún no ${n===1?'está':'están'} en la nube. ${n===1?'Está guardado':'Están guardados'} aquí y se suben solos apenas se reactive la cuenta: vuelve a entrar desde este mismo equipo y no borres la app ni sus datos.</div>`:''; })()}
     <p style="text-align:center;margin-top:16px"><button class="btn" onclick="cerrarSesion()">Cerrar sesión</button></p>`);
 }
 
@@ -2548,7 +2632,7 @@ function iniciarSesion(prof){
     const st = estadoSuscripcion(emp);
     const ok = st.estado==='activa' || st.estado==='gracia';
     if(!ok){ if(unsub){unsub();unsub=null;} datosActivos=false; pantallaBloqueo(); return; }
-    if(!datosActivos){ if(ME.rol==='cobrador' && EQUIPO_ESTADO!=='ok'){ if(EQUIPO_ESTADO!=='bloqueado') revisarEquipoYArrancar(); } else arrancarDatos(); } else scheduleRender();
+    if(!datosActivos){ if(ME.rol==='cobrador' && EQUIPO_ESTADO!=='ok'){ if(EQUIPO_ESTADO!=='bloqueado') revisarEquipoYArrancar(); } else arrancarDatos(); } else { scheduleRender(); setTimeout(()=>subirPendientes(), 3000); }
   }, err=>{ console.error(err); pantalla(`<img src="logo_dark.png" class="login-brand" alt="Kuota"><h1 style="font-size:22px">No se pudo cargar tu negocio</h1><p class="sub">Revisa tu conexión o comunícate con Kuota.</p><p style="text-align:center"><button class="btn" onclick="cerrarSesion()">Cerrar sesión</button></p>`); }));
 }
 function arrancarDatos(){
@@ -2580,6 +2664,7 @@ function arrancarDatos(){
   escucharEquipos();
   setTimeout(()=>{ try{ revisarCopiaAuto(); }catch(e){ console.error(e); } }, 8000);
   setTimeout(autoJornada, 1500);
+  setTimeout(()=>subirPendientes(), 8000);   // lo que quedó guardado en este celular sin subir
   render();
 }
 function avisoSoporte(){
@@ -2588,7 +2673,7 @@ function avisoSoporte(){
 }
 function salirSoporte(){ try{ localStorage.removeItem('kuota_soporte'); }catch(e){} detenerTodo(); ME=null; location.href='portal.html'; }
 function cerrarSesion(){
-  openModal(`<h3>¿Cerrar sesión?</h3><p class="muted" style="margin-top:-8px">Para volver a entrar necesitas tu correo y contraseña.</p>
+  openModal(`<h3>¿Cerrar sesión?</h3><p class="muted" style="margin-top:-8px">Para volver a entrar necesitas tu correo y contraseña.</p>${ME&&pendLeer().length?`<p style="font-size:13px"><b>Ojo:</b> en este celular hay ${pendLeer().length} registro(s) que aún no suben a la nube. No se borran: suben cuando vuelvas a entrar con este mismo usuario en este equipo.</p>`:''}
   <div class="actions"><button class="btn" onclick="closeModal()">Cancelar</button><button class="btn pri" id="btnSalir">Cerrar sesión</button></div>`);
   document.getElementById('btnSalir').onclick=async ()=>{
     closeModal(); detenerTodo(); ME=null;

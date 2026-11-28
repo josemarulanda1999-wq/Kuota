@@ -10,7 +10,7 @@ import { initializeApp, deleteApp } from 'firebase/app';
 import { initializeAuth, indexedDBLocalPersistence, browserLocalPersistence, inMemoryPersistence,
   onAuthStateChanged, signInWithEmailAndPassword, signOut, createUserWithEmailAndPassword, sendPasswordResetEmail } from 'firebase/auth';
 import { initializeFirestore, persistentLocalCache, persistentMultipleTabManager, collection, doc, setDoc, updateDoc,
-  deleteDoc, onSnapshot, query, where, getDoc, getDocs, writeBatch, arrayUnion } from 'firebase/firestore';
+  deleteDoc, onSnapshot, query, where, getDoc, getDocFromServer, getDocs, writeBatch, arrayUnion } from 'firebase/firestore';
 import { registerPlugin, CapacitorHttp, Capacitor } from '@capacitor/core';
 import { Filesystem, Directory, Encoding } from '@capacitor/filesystem';
 import { Share } from '@capacitor/share';
@@ -174,6 +174,8 @@ window.S = {
   setFotos: (pid, data) => setDoc(doc(db, ruta('fotos'), pid), clean(data)),
   auditar: data => setDoc(doc(collection(db, ruta('auditoria'))), clean(data)),
   async leerAuditoria() { try { const s = await getDocs(collection(db, ruta('auditoria'))); return list(s); } catch (e) { return []; } },
+  // ¿el documento ya está guardado en la nube? (true / false; null = sin señal, no se sabe)
+  async enNube(c, id) { try { const s = await getDocFromServer(doc(db, ruta(c), id)); return s.exists(); } catch (e) { return e && e.code === 'permission-denied' ? false : null; } },   // a la ruta no la dejan leer un doc que no existe
   async getUno(c, id) { try { const s = await getDoc(doc(db, ruta(c), id)); return s.exists() ? { id: s.id, ...s.data() } : null; } catch (e) { return null; } },
   async getComprobante(id) { try { const s = await getDoc(doc(db, ruta('comprobantes'), id)); return s.exists() ? s.data() : null; } catch (e) { return null; } },
   setComprobante: (id, data) => setDoc(doc(db, ruta('comprobantes'), id), clean(data)),

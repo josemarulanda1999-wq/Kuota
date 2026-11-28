@@ -288,7 +288,7 @@ async function borrarPagoKuota(id){
 async function bloquear(eid, si){
   const e=empById(eid);
   if(si && !await confirmar(`¿Bloquear ${e.nombre}? Nadie del negocio podrá usar Kuota hasta que lo desbloquees.`)) return;
-  P().update('empresas/'+eid,{estado:si?'bloqueada':'activa'}).then(()=>toast(si?'Empresa bloqueada':'Empresa desbloqueada')).catch(falla);
+  P().update('empresas/'+eid, si ? {estado:'bloqueada', bloqueadoMs:Date.now()} : {estado:'activa'}).then(()=>toast(si?'Empresa bloqueada':'Empresa desbloqueada')).catch(falla);
 }
 V.pagos = () => {
   const mes = vs.mes || hoyK().slice(0,7);

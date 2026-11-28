@@ -16,7 +16,16 @@ service cloud.firestore {
     function hasMe() { return signedIn() && exists(meDoc()); }
     function me() { return get(meDoc()).data; }
     function emp(eid) { return get(/databases/$(database)/documents/empresas/$(eid)).data; }
-    function vigente(eid) { return emp(eid).estado == 'activa' && request.time.toMillis() < emp(eid).venceMs; }
+    function vigente(eid) { return (emp(eid).estado == 'activa' && request.time.toMillis() < emp(eid).venceMs) || hechoAntes(emp(eid)); }
+    // lo que se registró en la app ANTES del bloqueo (p. ej. sin señal) igual sube cuando el celular se conecta,
+    // aunque la suscripción ya esté vencida o bloqueada: solo registros nuevos, hechos hasta 4 días antes de subir
+    function hechoAntes(e) {
+      return request.method == 'create' && request.resource.data.get('creado', 0) is number
+        && request.resource.data.get('creado', 0) <= request.time.toMillis()
+        && request.resource.data.get('creado', 0) > request.time.toMillis() - 345600000
+        && ((e.estado == 'activa' && request.resource.data.get('creado', 0) < e.get('venceMs', 0))
+            || (e.estado == 'bloqueada' && request.resource.data.get('creado', 0) < e.get('bloqueadoMs', 0)));
+    }
     function enEmpresa(eid) { return hasMe() && me().activo == true && me().get('suspendido', false) != true && me().empresaId == eid; }
     function isAdm(eid) { return enEmpresa(eid) && me().rol in ['ceo', 'admin'] && vigente(eid); }
     function isCeo(eid) { return enEmpresa(eid) && me().rol == 'ceo' && vigente(eid); }

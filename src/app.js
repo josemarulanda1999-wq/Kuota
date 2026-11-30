@@ -75,7 +75,7 @@ function nubeNuevo(col, id, obj){
 }
 function avisarPendientes(){ if(datosActivos) scheduleRender(); }
 function pendFallido(x){ const l=pendLeer('fallidos'); l.push(Object.assign({}, x, {falloEn:Date.now()})); pendGuardar(l, 'fallidos'); }
-const conTiempo = (p, ms) => Promise.race([p.then(()=>'ok'), new Promise(r=>setTimeout(()=>r('tarde'), ms))]);
+const esperarSubida = (p, ms) => Promise.race([p.then(()=>'ok'), new Promise(r=>setTimeout(()=>r('tarde'), ms))]);
 let subiendoPend = false;
 async function subirPendientes(manual){
   if(subiendoPend || !ME || !datosActivos || !cuentaVigente()) return;
@@ -88,7 +88,7 @@ async function subirPendientes(manual){
       if(!x.op && Date.now()-(x.t||0) < 60000) continue;           // recién hecho: lo está subiendo la app
       if(!x.op){ const hay = await S.enNube(x.col, x.id); if(hay===null) continue; if(hay){ pendQuitar(x.k); continue; } }
       try{
-        const r = await conTiempo(x.op==='upd' ? S.update(x.col, x.id, x.data) : S.set(x.col, x.id, x.data), 20000);
+        const r = await esperarSubida(x.op==='upd' ? S.update(x.col, x.id, x.data) : S.set(x.col, x.id, x.data), 20000);
         if(r==='ok'){ pendQuitar(x.k); subidos++; }
       }catch(e){
         if(e && e.code==='permission-denied' && !cuentaVigente()) break;
